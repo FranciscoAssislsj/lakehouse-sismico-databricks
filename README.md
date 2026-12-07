@@ -1,4 +1,4 @@
-# Lakehouse Sísmico
+# Lakehouse Sísmico - Databricks
 
 **Pipeline de dados de ponta a ponta no Databricks que extrai, unifica e modela eventos sísmicos de dois catálogos
 internacionais (USGS e EMSC), em arquitetura medalhão sobre Delta Lake e Unity Catalog, com orquestração e deploy
@@ -14,20 +14,34 @@ declarados como código via Databricks Asset Bundles.**
 
 ## Sumário
 
-1. [Contexto e objetivo](#1-contexto-e-objetivo)
-2. [Escopo](#2-escopo)
-3. [Arquitetura](#3-arquitetura)
-4. [Stack](#4-stack)
-5. [Camadas em detalhe](#5-camadas-em-detalhe)
-6. [Decisões de engenharia](#6-decisões-de-engenharia)
-7. [Modelo de dados](#7-modelo-de-dados)
-8. [Qualidade de dados](#8-qualidade-de-dados)
-9. [Orquestração e deploy](#9-orquestração-e-deploy)
-10. [Como executar](#10-como-executar)
-11. [Operação](#11-operação)
-12. [Limitações conhecidas](#12-limitações-conhecidas)
-13. [Roadmap](#13-roadmap)
-14. [Estrutura do repositório](#14-estrutura-do-repositório)
+- [Lakehouse Sísmico - Databricks](#lakehouse-sísmico---databricks)
+  - [Sumário](#sumário)
+  - [1. Contexto e objetivo](#1-contexto-e-objetivo)
+  - [2. Escopo](#2-escopo)
+  - [3. Arquitetura](#3-arquitetura)
+  - [4. Stack](#4-stack)
+  - [5. Camadas em detalhe](#5-camadas-em-detalhe)
+    - [5.1 Extração: API → landing](#51-extração-api--landing)
+    - [5.2 Bronze: landing → Delta](#52-bronze-landing--delta)
+    - [5.3 Silver: Bronze → contrato único](#53-silver-bronze--contrato-único)
+    - [5.4 Gold: Silver → respostas](#54-gold-silver--respostas)
+  - [6. Decisões de engenharia](#6-decisões-de-engenharia)
+    - [6.1 "Mesmo padrão" não é "mesmo contrato"](#61-mesmo-padrão-não-é-mesmo-contrato)
+    - [6.2 Um checkpoint por fonte, por construção](#62-um-checkpoint-por-fonte-por-construção)
+    - [6.3 `MERGE` condicional: idempotência e proteção contra regressão](#63-merge-condicional-idempotência-e-proteção-contra-regressão)
+    - [6.4 Change Data Feed ligado desde a criação](#64-change-data-feed-ligado-desde-a-criação)
+    - [6.5 Modelagem orientada ao dado](#65-modelagem-orientada-ao-dado)
+  - [7. Modelo de dados](#7-modelo-de-dados)
+    - [Bronze · `sismos.bronze.<fonte>_raw`](#bronze--sismosbronzefonte_raw)
+    - [Silver · `sismos.silver.eventos`](#silver--sismossilvereventos)
+    - [Gold · `sismos.gold.*`](#gold--sismosgold)
+  - [8. Qualidade de dados](#8-qualidade-de-dados)
+  - [9. Orquestração e deploy](#9-orquestração-e-deploy)
+  - [10. Como executar](#10-como-executar)
+  - [11. Operação](#11-operação)
+  - [12. Limitações conhecidas](#12-limitações-conhecidas)
+  - [13. Roadmap](#13-roadmap)
+  - [14. Estrutura do repositório](#14-estrutura-do-repositório)
 
 ---
 
