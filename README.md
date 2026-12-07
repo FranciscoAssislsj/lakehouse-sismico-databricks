@@ -1,298 +1,181 @@
-# Lakehouse Sísmico · Databricks
+# 🌍 Lakehouse Sísmico
 
-Pipeline de dados de terremotos em **arquitetura medalhão** (Bronze → Silver → Gold) no Databricks. Ele
-consome dois catálogos sísmicos públicos, **USGS** (EUA) e **EMSC** (Europa), unifica os dois num só contrato e
-responde à pergunta de negócio de uma resseguradora:
+**Pipeline de dados de ponta a ponta no Databricks que coleta, unifica e analisa terremotos de dois catálogos
+sísmicos internacionais, em arquitetura medalhão e com deploy automatizado via Databricks Asset Bundles.**
 
-> **Onde o chão treme, com que força, com que frequência, e quanto a primeira estimativa erra?**
-
-O deploy e a orquestração são feitos com **Databricks Asset Bundles (DABs)**: um único job serverless roda as
-três camadas na ordem certa.
-
----
-
-## Sumário
-
-- [Visão geral](#visão-geral)
-- [Estrutura do repositório](#estrutura-do-repositório)
-- [Fontes de dados](#fontes-de-dados)
-- [Camada Bronze · `bronze_ingestao.py`](#camada-bronze--bronze_ingestaopy)
-- [Camada Silver · `03_silver.py`](#camada-silver--03_silverpy)
-- [Camada Gold · `04_gold.py`](#camada-gold--04_goldpy)
-- [O job e o bundle](#o-job-e-o-bundle)
-- [Como rodar](#como-rodar)
-- [Decisões de projeto](#decisões-de-projeto)
-- [Solução de problemas](#solução-de-problemas)
+![Databricks](https://img.shields.io/badge/Databricks-FF3621?logo=databricks&logoColor=white)
+![Apache Spark](https://img.shields.io/badge/PySpark-E25A1C?logo=apachespark&logoColor=white)
+![Delta Lake](https://img.shields.io/badge/Delta_Lake-00ADD4?logo=delta&logoColor=white)
+![SQL](https://img.shields.io/badge/SQL-4479A1?logo=databricks&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
 
 ---
 
-## Visão geral
+## 📌 Sobre o projeto
+
+Construí este projeto para responder a uma pergunta de negócio no estilo de uma **resseguradora**, empresa que
+precisa precificar o risco de catástrofes naturais:
+
+> **Onde o chão treme, com que força, com que frequência, e quanto a primeira estimativa de um terremoto erra?**
+
+Para isso, desenvolvi um lakehouse que:
+
+- **extrai** os eventos sísmicos de magnitude ≥ 2,5 das APIs públicas do **USGS** (EUA) e do **EMSC** (Europa);
+- **ingere** os arquivos brutos de forma incremental com **Auto Loader**;
+- **unifica** as duas fontes, que têm formatos, tipos e vocabulários diferentes, num **modelo de dados único**;
+- **mantém o histórico de revisões** de cada evento com `MERGE` idempotente e **Change Data Feed**;
+- **entrega tabelas analíticas** de frequência, intensidade e localização dos terremotos;
+- **orquestra tudo** num job serverless, versionado e implantado com **Databricks Asset Bundles**.
+
+---
+
+## 🏗️ Arquitetura
 
 ```mermaid
 flowchart LR
-    subgraph APIs FDSN
-        U[USGS<br/>earthquake.usgs.gov]
-        E[EMSC<br/>seismicportal.eu]
+    subgraph Fontes["APIs FDSN"]
+        U[USGS]
+        E[EMSC]
     end
 
-    subgraph Bronze
-        LU[/landing/terremotos/usgs/]
-        LE[/landing/terremotos/emsc/]
-        BU[(bronze.usgs_raw)]
-        BE[(bronze.emsc_raw)]
+    subgraph Bronze["🥉 Bronze · dado bruto"]
+        L[/Volume landing<br/>JSON por mês/]
+        BU[(usgs_raw)]
+        BE[(emsc_raw)]
     end
 
-    subgraph Silver
-        S[(silver.eventos)]
+    subgraph Silver["🥈 Silver · dado confiável"]
+        S[(eventos)]
     end
 
-    subgraph Gold
+    subgraph Gold["🥇 Gold · dado de negócio"]
         G1[(terremotos_por_mes)]
         G2[(terremotos_por_magnitude)]
         G3[(terremotos_por_regiao)]
     end
 
-    U -->|/count + /query| LU -->|Auto Loader| BU
-    E -->|/count + /query| LE -->|Auto Loader| BE
-    BU -->|normalizar_usgs + MERGE| S
-    BE -->|normalizar_emsc + MERGE| S
-    S --> G1 & G2 & G3
+    U & E -->|requests + retry| L
+    L -->|Auto Loader| BU & BE
+    BU & BE -->|normalização + MERGE| S
+    S -->|SQL| G1 & G2 & G3
 ```
 
-| Camada | Notebook | Grão | Como grava |
-|---|---|---|---|
-| **Bronze** | `src/bronze_ingestao.py` | 1 linha = 1 resposta da API (1 mês) | Auto Loader incremental, append |
-| **Silver** | `src/03_silver.py` | 1 linha = 1 evento por fonte, na revisão mais nova | `MERGE` idempotente por `(fonte, id)` |
-| **Gold** | `src/04_gold.py` | agregados (mês, magnitude, região) por fonte | `CREATE OR REPLACE`, recalculada inteira |
-
-Tudo fica no catálogo Unity Catalog **`sismos`**, com os schemas `bronze`, `silver` e `gold`.
-
----
-
-## Estrutura do repositório
-
-```
-.
-├── databricks.yml                       # configuração do bundle: nome, variáveis, targets dev/prod
-├── resources/
-│   └── lakehouse_sismico.job.yml        # job pipeline_terremotos (5 tasks)
-├── src/
-│   ├── bronze_ingestao.py               # API → landing → Bronze
-│   ├── 03_silver.py                     # Bronze → Silver
-│   └── 04_gold.py                       # Silver → Gold
-└── .gitignore
-```
-
-Os notebooks estão no formato *source* do Databricks (`# Databricks notebook source`) e declaram no cabeçalho
-o ambiente serverless que usam (`environment_version = "6"`).
-
----
-
-## Fontes de dados
-
-As duas fontes seguem o padrão **FDSN Event Web Service**, mas "mesmo padrão" não quer dizer "mesmo contrato".
-As diferenças abaixo moldaram o código:
-
-| | USGS | EMSC |
+| Camada | O que faz | Técnica principal |
 |---|---|---|
-| URL base | `https://earthquake.usgs.gov/fdsnws/event/1` | `https://www.seismicportal.eu/fdsnws/event/1` |
-| `format` | `geojson` | `json` (sem ele, o `/count` responde **XML**) |
-| `/count` | `{"count", "maxAllowed"}` | só `{"count"}`; o limite (20.000) é documentado, mas não vem na resposta |
-| Pedido grande demais | HTTP `400` | HTTP `413` |
-| `endtime=2025-08-01` | até 01/08 00:00 | **inclui o dia 01/08 inteiro**: com data pura, os meses se sobrepõem |
-| ID do evento | `id` | `id` (= `properties.unid`) |
-| Horário / revisão | `time`, `updated` em **ms desde 1970** | `time`, `lastupdate` em **texto ISO 8601** |
-| Tipo do evento | `type` = `earthquake` | `evtype` = `ke` (*known earthquake*) |
-| Lugar | `place` | `flynn_region` |
+| 🥉 **Bronze** | Guarda a resposta da API exatamente como veio, um arquivo por mês | Auto Loader (`cloudFiles`) com `availableNow`, um checkpoint por fonte |
+| 🥈 **Silver** | Uma linha por evento, as duas fontes no mesmo contrato, sempre na revisão mais nova | `explode`, normalização por fonte, deduplicação com window function, `MERGE` condicional |
+| 🥇 **Gold** | Agregados prontos para análise, sempre separados por fonte | SQL com `count_if`, `FILTER`, window functions e `CREATE OR REPLACE` |
 
-Filtro aplicado na extração: **magnitude ≥ 2,5**.
+Tudo é governado pelo **Unity Catalog**, no catálogo `sismos`, com schemas `bronze`, `silver` e `gold`.
 
 ---
 
-## Camada Bronze · `bronze_ingestao.py`
+## 🛠️ Tecnologias
 
-Um único notebook de Bronze para o tópico *terremotos*. A fonte é parâmetro. Tudo o que muda de uma fonte
-para outra fica **só** no dicionário `FONTES`; o resto do código não sabe de onde o dado vem.
-
-> **Regra:** nova fonte de terremoto = nova entrada em `FONTES`, nunca um notebook copiado.
-
-### Parâmetros
-
-| Widget | Valores | Padrão | Para que serve |
-|---|---|---|---|
-| `fonte` | `usgs`, `emsc` | `usgs` | Qual catálogo extrair e carregar |
-| `ano` | ano com 4 dígitos | `2025` | Ano extraído, mês a mês |
-| `extrair` | `sim`, `nao` | `sim` | `nao` pula a chamada à API e carrega só o que já está na landing (o "plano B") |
-
-### Saídas
-
-| O quê | Onde |
+| Categoria | Ferramentas |
 |---|---|
-| Arquivos brutos | `/Volumes/sismos/bronze/landing/terremotos/<fonte>/ano=AAAA/mes=MM.geojson` |
-| Tabela Bronze | `sismos.bronze.<fonte>_raw` (`usgs_raw`, `emsc_raw`) |
-| Checkpoint | `/Volumes/sismos/bronze/checkpoints/terremotos/<fonte>` (um por fonte) |
-
-O notebook cria, se não existirem, o catálogo `sismos`, o schema `sismos.bronze` e os volumes `landing` e
-`checkpoints`.
-
-### Etapas
-
-1. **Extração (API → landing)**, um mês por vez:
-   - monta a janela do mês **sempre com hora** (`T00:00:00`). Isso resolve a sobreposição do EMSC e não muda nada no USGS;
-   - chama `/count` e aborta se o total passar do limite da fonte;
-   - chama `/query` e confere que vieram exatamente `count` eventos;
-   - grava o JSON cru em `mes=MM.geojson`;
-   - repete em caso de `429` ou `5xx`, com espera exponencial (1, 2, 4, 8, 16 s). Um `4xx` significa pedido errado e falha na hora;
-   - um mês que falha não derruba os outros: no fim, o notebook falha listando os meses com problema.
-2. **Carga (landing → Bronze)** com **Auto Loader** (`cloudFiles`) e `trigger(availableNow=True)`:
-   lê só os arquivos novos, infere o schema (guardado em `<checkpoint>/_schema`) e adiciona `_ingested_at` e
-   `_source_file`. A Bronze guarda o JSON **como veio**: um array `features` por linha.
-3. **Conferências**: para cada mês, compara `metadata.count` (o que a API disse) com `size(features)` (o que
-   chegou na Bronze) e mostra o `DESCRIBE HISTORY` da tabela.
-
-### A armadilha do checkpoint
-
-O checkpoint é a memória de **uma** consulta de streaming: quais arquivos ela já viu e com qual schema. Num teste
-no Free Edition, usar o mesmo checkpoint para EMSC e depois USGS falhou com `LOCATION_OVERLAP`. Fora do Unity
-Catalog, o mesmo erro pode passar **sem aviso** (arquivos tratados como já lidos, schema de uma fonte aplicado à
-outra), e a única saída é apagar o checkpoint e reprocessar tudo.
-
-Por isso o caminho do checkpoint deriva do mesmo `<tópico>/<fonte>` da landing: **um checkpoint por fonte**.
+| Plataforma | Databricks (compute serverless), Unity Catalog, Volumes |
+| Processamento | PySpark, Spark SQL, Structured Streaming |
+| Armazenamento | Delta Lake (MERGE, Change Data Feed, Time Travel, RESTORE) |
+| Ingestão | Auto Loader, Python `requests` |
+| Orquestração e deploy | Lakeflow Jobs, Databricks Asset Bundles, Databricks CLI |
+| Versionamento | Git, GitHub (fluxo `develop` → `main`) |
 
 ---
 
-## Camada Silver · `03_silver.py`
+## ⭐ Destaques técnicos
 
-Traduz as duas Bronzes para **um** contrato, na tabela `sismos.silver.eventos`.
+Alguns problemas reais que encontrei e como resolvi:
 
-### Parâmetros
+### 1. Duas APIs "iguais" com contratos diferentes
+USGS e EMSC seguem o mesmo padrão (FDSN), mas divergem em quase tudo: o USGS manda datas em milissegundos e o EMSC
+em texto ISO 8601; os campos têm nomes diferentes; a profundidade do EMSC vem com o sinal invertido no GeoJSON; e
+o EMSC interpreta `endtime=2025-08-01` como "até o fim do dia 1º", o que **duplicaria eventos entre meses**.
 
-| Widget | Valores | Padrão | Para que serve |
-|---|---|---|---|
-| `fonte` | `usgs`, `emsc` | `usgs` | Qual Bronze ler |
-| `simular_revisao` | `nao`, `sim` | `nao` | Didático: simula uma revisão de magnitude (só com `fonte = usgs`) |
+**Solução:** uma configuração por fonte num único dicionário (`FONTES`), janelas de data sempre com hora explícita, e
+uma função de normalização por fonte (`normalizar_usgs`, `normalizar_emsc`) que traduz tudo para o mesmo contrato.
+Adicionar uma terceira fonte significa adicionar uma entrada e uma função, e não copiar um notebook.
 
-### As quatro promessas da Silver
+### 2. Extração confiável
+- Antes de baixar, consulto o `/count` da API e paro se o mês passar do limite permitido.
+- Depois de baixar, confiro se a quantidade de eventos recebida bate com o `/count`, para não gravar uma resposta truncada.
+- Repito automaticamente em caso de `429` ou `5xx`, com espera exponencial.
+- Um mês com erro não interrompe os demais; no fim, o processo falha listando exatamente quais meses deram problema.
 
-1. **Grão.** Uma linha por evento: o array `features` vira linhas com `explode`.
-2. **Tipo.** Mesmos nomes, mesmos tipos e mesmo vocabulário para as duas fontes, com uma função de tradução por
-   fonte (`normalizar_usgs`, `normalizar_emsc`).
-3. **Escopo.** Nada é descartado: explosões de mina e outros eventos ficam na tabela, identificados pela coluna
-   `tipo`. Quem filtra é a Gold.
-4. **Versão.** `MERGE` por `(fonte, id)`: evento novo entra, revisão mais nova atualiza, versão velha é ignorada.
+### 3. A armadilha do checkpoint compartilhado
+Nos testes, usar o mesmo checkpoint do Auto Loader para as duas fontes causou `LOCATION_OVERLAP`: a consulta de uma
+fonte herdou a memória (arquivos já lidos e schema) da outra. Fora do Unity Catalog, esse erro poderia passar sem
+aviso e corromper a carga. **Solução:** o caminho do checkpoint é derivado do mesmo `<tópico>/<fonte>` da landing,
+então é impossível duas fontes compartilharem um.
 
-### Contrato da tabela `sismos.silver.eventos`
+### 4. Idempotência e histórico de revisões
+Agências sísmicas revisam a magnitude dos eventos depois de publicados. A Silver usa um `MERGE` que só atualiza
+quando a revisão que chega é **mais nova** que a gravada:
 
-A tabela é criada com **schema explícito** (não inferido), com `COMMENT` em cada coluna e **Change Data Feed**
-ligado (`delta.enableChangeDataFeed = true`).
+```sql
+MERGE INTO sismos.silver.eventos AS t
+USING origem AS s
+ON t.fonte = s.fonte AND t.id = s.id
+WHEN MATCHED AND s.atualizado_em > t.atualizado_em THEN UPDATE SET *
+WHEN NOT MATCHED THEN INSERT *
+```
 
-| Coluna | Tipo | USGS | EMSC |
-|---|---|---|---|
-| `fonte` | STRING | `'usgs'` | `'emsc'` |
-| `id` | STRING | `id` | `id` |
-| `evento_em` | TIMESTAMP (UTC) | `timestamp_millis(time)` | `to_timestamp(time)` |
-| `atualizado_em` | TIMESTAMP (UTC) | `timestamp_millis(updated)` | `to_timestamp(lastupdate)` |
-| `magnitude` | DOUBLE | `mag` | `mag` |
-| `tipo_magnitude` | STRING | `lower(magType)` | `lower(magtype)` |
-| `lugar` | STRING | `place` | `flynn_region` |
-| `longitude`, `latitude` | DOUBLE | `geometry.coordinates[0]`, `[1]` | `properties.lon`, `lat` |
-| `profundidade_km` | DOUBLE | `coordinates[2]` | `properties.depth` (**não** `coordinates[2]`, que vem com sinal invertido) |
-| `tipo` | STRING | `type` | `ke`/`fe` → `earthquake`; o resto → `emsc:<código>` |
-| `status` | STRING | `status` | nulo |
-| `tsunami` | BOOLEAN | `tsunami = 1` | nulo |
-| `significancia` | INT | `sig` | nulo |
-| `rede` | STRING | `net` | `auth` |
-| `alerta` | STRING | `alert` (PAGER) | nulo |
-| `url` | STRING | `url` | montada a partir do `unid` |
-| `_arquivo_origem` | STRING | arquivo da landing | arquivo da landing |
-| `_atualizado_na_silver` | TIMESTAMP | momento do `MERGE` | momento do `MERGE` |
+Resultado:
+- reprocessar a Bronze inteira **não altera nenhuma linha** (0 linhas afetadas na segunda execução);
+- uma versão antiga relida da landing **nunca sobrescreve** uma revisão mais nova;
+- com o **Change Data Feed**, cada revisão fica registrada com o valor antes e depois, base para medir quanto a
+  primeira estimativa de magnitude erra.
 
-Chave: `PRIMARY KEY (fonte, id)`. No Unity Catalog ela é **informativa**: documenta a chave, mas não impede
-duplicatas. Quem garante a unicidade é o `MERGE`.
+O notebook da Silver inclui uma demonstração disso: simula a revisão do terremoto de Kamchatka (julho/2025) de 8,8
+para 8,9, mostra o antes e o depois no Change Data Feed, prova que reprocessar não desfaz a revisão e volta a tabela
+ao estado original com `RESTORE`.
 
-### Fluxo
-
-1. **Explode** `features` → uma linha por evento.
-2. **Normaliza** com a função da fonte e reordena as colunas pelo contrato lido da própria tabela (se faltar ou
-   sobrar coluna, o erro aparece aqui).
-3. **Deduplica** com uma janela `row_number()` por `(fonte, id)`, ordenada por `atualizado_em DESC`. Sem isso, o
-   `MERGE` falharia com `DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE` quando a Bronze tiver o mesmo evento
-   em mais de um arquivo.
-4. **MERGE**:
-
-   ```sql
-   MERGE INTO sismos.silver.eventos AS t
-   USING origem AS s
-   ON t.fonte = '<fonte>' AND t.fonte = s.fonte AND t.id = s.id
-   WHEN MATCHED AND s.atualizado_em > t.atualizado_em THEN UPDATE SET *
-   WHEN NOT MATCHED THEN INSERT *
-   ```
-
-   | A origem traz | A Silver tem | Resultado |
-   |---|---|---|
-   | `(fonte, id)` novo | nada | **INSERT** |
-   | revisão mais nova | versão anterior | **UPDATE** |
-   | mesma revisão ou mais velha | o evento | **nada** |
-
-   Por isso a Silver é **idempotente**: a segunda execução seguida mexe em **zero linhas**, e reler a Bronze antiga
-   nunca desfaz uma revisão mais nova.
-5. **Conferências**: eventos na Bronze × linhas na Silver × IDs distintos × chaves nulas, por fonte, e a contagem por
-   `tipo`.
-
-### Simulação de revisão (didática)
-
-Com `fonte = usgs` e `simular_revisao = sim`, o notebook:
-
-1. anota a versão atual da tabela;
-2. "revisa" o terremoto de Kamchatka (`us6000qw60`) de magnitude 8,8 para **8,9**;
-3. mostra o antes e o depois no **Change Data Feed** (`table_changes`);
-4. roda o `MERGE` da Bronze de novo e mostra que a versão antiga **não** sobrescreve a revisão;
-5. desfaz tudo com `RESTORE TABLE ... TO VERSION AS OF`.
-
-> Não use `simular_revisao = sim` no job: ele existe só para a aula.
-
-### Curiosidades do dado
-
-- O mesmo terremoto aparece nas duas fontes com IDs diferentes e até um segundo de diferença no horário. Por isso a
-  chave inclui a `fonte`.
-- Há eventos com **profundidade negativa** nas duas fontes. Não é erro: a profundidade é medida a partir do nível do
-  mar, e um tremor sob uma montanha pode estar acima dele. Uma regra "profundidade ≥ 0" jogaria fora dado bom.
-- Todos os horários estão em **UTC**. Converter para o fuso de quem lê é trabalho da consulta.
+### 5. Decisões de modelagem orientadas ao dado
+- **Chave composta `(fonte, id)`:** o mesmo terremoto tem IDs diferentes em cada catálogo.
+- **A Silver não descarta nada:** explosões de mina e eventos não confirmados ficam na tabela, marcados na coluna
+  `tipo`. Quem filtra é a Gold, onde a pergunta de negócio é conhecida.
+- **Profundidade negativa é dado válido:** tremores sob montanhas ficam acima do nível do mar. Uma regra
+  "profundidade ≥ 0" pareceria óbvia e jogaria fora dado bom.
+- **Nunca somar as fontes:** o mesmo evento grande aparece nos dois catálogos. Toda tabela Gold mantém a coluna
+  `fonte`.
+- **Horários sempre em UTC** na Silver; conversão de fuso fica para a consulta.
 
 ---
 
-## Camada Gold · `04_gold.py`
+## 🗂️ Modelo de dados
 
-Notebook 100% SQL. Considera só `tipo = 'earthquake'` e é recalculado inteiro a cada execução
-(`CREATE OR REPLACE`). A Gold é pequena e totalmente derivada da Silver, então não há histórico a perder (e o Delta
-guarda as versões anteriores mesmo assim).
+### Silver · `sismos.silver.eventos`
 
-> **Nunca some as fontes.** O mesmo terremoto está nos dois catálogos. Toda tabela Gold tem a coluna `fonte`, e as
-> duas visões ficam lado a lado.
+Tabela com schema explícito, documentada coluna a coluna (os comentários aparecem no Catalog Explorer).
 
-| Tabela | Grão | Colunas | Responde |
-|---|---|---|---|
-| `sismos.gold.terremotos_por_mes` | mês × fonte | `terremotos`, `magnitude_media`, `magnitude_max`, `m5_ou_mais` | **Com que frequência** |
-| `sismos.gold.terremotos_por_magnitude` | grau inteiro × fonte | `terremotos`, `pct_da_fonte` (soma 100 por fonte) | **Com que força** |
-| `sismos.gold.terremotos_por_regiao` | região × fonte | `m5_ou_mais`, `terremotos`, `magnitude_max`, `profundidade_media_km` | **Onde** |
+| Coluna | Tipo | Descrição |
+|---|---|---|
+| `fonte` 🔑 | STRING | `usgs` ou `emsc` |
+| `id` 🔑 | STRING | ID do evento no catálogo de origem |
+| `evento_em` | TIMESTAMP | Quando o tremor aconteceu (UTC) |
+| `atualizado_em` | TIMESTAMP | Última revisão na fonte; decide o `MERGE` |
+| `magnitude`, `tipo_magnitude` | DOUBLE, STRING | Magnitude e escala (`mb`, `ml`, `mww`...) |
+| `lugar` | STRING | Descrição do local |
+| `latitude`, `longitude`, `profundidade_km` | DOUBLE | Localização do hipocentro |
+| `tipo` | STRING | `earthquake`, `mining explosion`, `emsc:<código>`... |
+| `status`, `tsunami`, `significancia`, `alerta` | vários | Campos exclusivos do USGS (nulos no EMSC) |
+| `rede`, `url` | STRING | Rede que publicou e link do evento |
+| `_arquivo_origem`, `_atualizado_na_silver` | STRING, TIMESTAMP | Linhagem e auditoria |
 
-Detalhes:
+### Gold
 
-- **Região:** no USGS, é o trecho depois da última vírgula de `place`; no EMSC, o fim da região Flinn-Engdahl, em
-  *Title Case*.
-- **Ordene regiões por `m5_ou_mais`.** Abaixo de magnitude 5, a contagem mede mais **onde há sismógrafo** do que
-  onde há terremoto.
-- O notebook também mostra as fontes lado a lado com `FILTER (WHERE ...)`, sem `PIVOT`, e confere que o total na
-  Gold bate com o total de terremotos na Silver.
-
-A quarta pergunta, **quanto a primeira estimativa erra**, depende do Change Data Feed acumulando revisões ao longo
-do tempo e fica para a próxima etapa do projeto.
+| Tabela | Grão | Responde |
+|---|---|---|
+| `terremotos_por_mes` | mês × fonte | **Com que frequência:** total, magnitude média e máxima, quantos ≥ 5 |
+| `terremotos_por_magnitude` | grau × fonte | **Com que força:** distribuição e percentual por grau de magnitude |
+| `terremotos_por_regiao` | região × fonte | **Onde:** ranking de regiões por terremotos ≥ 5, profundidade média |
 
 ---
 
-## O job e o bundle
+## 🚀 Orquestração e deploy (Databricks Asset Bundles)
 
-O bundle (`databricks.yml`) define o job **`pipeline_terremotos`** (`resources/lakehouse_sismico.job.yml`):
+Todo o projeto é declarado como código: o job, as tasks, os parâmetros e os ambientes ficam em YAML, versionados
+junto com os notebooks.
 
 ```mermaid
 flowchart LR
@@ -302,110 +185,60 @@ flowchart LR
     SE --> G[gold]
 ```
 
-- As duas Bronzes rodam **em paralelo**: cada uma tem landing, tabela e checkpoint próprios.
-- As duas Silvers rodam **em sequência**: as duas fazem `MERGE` na mesma tabela, e assim evitam conflito de escrita
-  concorrente.
-- `max_concurrent_runs: 1`: duas execuções do job nunca se sobrepõem.
-- Nenhum cluster é declarado: as tasks rodam em **serverless**.
-
-### Parâmetros do job
-
-| Parâmetro | Padrão | Efeito |
-|---|---|---|
-| `ano` | `2025` | Ano extraído pela Bronze |
-| `extrair` | `nao` | Com `nao`, o job **não chama as APIs** e só carrega o que já está na landing. Use `sim` para baixar os dados |
-
-> Na primeira execução num workspace novo, a landing está vazia: rode com `extrair=sim`.
-
-### Targets
-
-| Target | Modo | Observação |
-|---|---|---|
-| `dev` (padrão) | `development` | Recursos ganham o prefixo `[dev <usuário>]` e agendamentos ficam pausados |
-| `prod` | `production` | Deploy em `/Workspace/Users/<usuário>/.bundle/lakehouse_sismico/prod` |
-
-> Os notebooks usam o catálogo `sismos` fixo no código. Por isso, `dev` e `prod` escrevem nas **mesmas tabelas**.
-> Para isolar os ambientes, parametrize o catálogo nos notebooks e passe-o pelo bundle.
+- As Bronzes das duas fontes rodam **em paralelo** (cada uma tem landing, tabela e checkpoint próprios).
+- As Silvers rodam **em sequência**, porque escrevem na mesma tabela.
+- Compute **serverless**: nenhum cluster para configurar ou manter.
+- `max_concurrent_runs: 1` impede execuções sobrepostas.
+- Dois ambientes: `dev` (recursos com prefixo do usuário e agendamentos pausados) e `prod`.
 
 ---
 
-## Como rodar
+## ▶️ Como executar
 
-### Pré-requisitos
-
-- Workspace Databricks com **Unity Catalog** e **serverless** habilitados (funciona no Free Edition).
-- Permissão para criar catálogo, schema e volume (ou um catálogo `sismos` já criado).
-- [Databricks CLI](https://docs.databricks.com/dev-tools/cli/) **v0.218+**.
-
-### 1. Autenticar
+**Pré-requisitos:** workspace Databricks com Unity Catalog e serverless (o Free Edition atende) e a
+[Databricks CLI](https://docs.databricks.com/dev-tools/cli/) instalada.
 
 ```bash
+# 1. autenticar no workspace
 databricks auth login --host https://<seu-workspace>.cloud.databricks.com --profile lakehouse
-```
 
-Se usar outro workspace, ajuste o `host` dos targets em `databricks.yml`.
-
-### 2. Validar e fazer o deploy
-
-```bash
+# 2. validar e implantar o bundle
 databricks bundle validate --strict -t dev --profile lakehouse
 databricks bundle deploy -t dev --profile lakehouse
-```
 
-### 3. Executar o pipeline
-
-```bash
-# primeira carga: baixa os dados das APIs
+# 3. primeira execução: baixa os dados das APIs
 databricks bundle run pipeline_terremotos -t dev --profile lakehouse --params extrair=sim,ano=2025
 
-# execuções seguintes, sem chamar as APIs
+# execuções seguintes, reaproveitando o que já está na landing
 databricks bundle run pipeline_terremotos -t dev --profile lakehouse
 ```
 
-### Rodar os notebooks à mão
-
-Os notebooks também funcionam de forma interativa, na ordem abaixo, trocando o widget `fonte`:
-
-1. `bronze_ingestao` com `fonte=usgs`, depois com `fonte=emsc`;
-2. `03_silver` com `fonte=usgs`, depois com `fonte=emsc`;
-3. `04_gold`.
-
-### Recomeçar do zero
-
-- **Silver:** não tem checkpoint; é derivada da Bronze inteira. `DROP TABLE sismos.silver.eventos` e rode de novo,
-  uma vez por fonte (há uma célula comentada no fim do notebook para isso).
-- **Gold:** é recriada a cada execução.
-- **Bronze:** para reprocessar uma fonte, apague a tabela `<fonte>_raw` **e** o checkpoint
-  `/Volumes/sismos/bronze/checkpoints/terremotos/<fonte>` juntos.
-
----
-
-## Decisões de projeto
-
-| Decisão | Por quê |
-|---|---|
-| Um notebook de Bronze, fonte como parâmetro | Evita cópias divergentes; nova fonte = nova entrada em `FONTES` |
-| Bronze guarda o JSON como veio | Renomear campos é trabalho da Silver; a Bronze é o registro fiel da fonte |
-| Um checkpoint por fonte | Checkpoint compartilhado mistura memória e schema das fontes (`LOCATION_OVERLAP`) |
-| Janela de datas sempre com hora | O EMSC trata data pura como o dia inteiro e duplicaria eventos entre meses |
-| Conferir `/count` × `/query` | Detecta resposta truncada antes de gravar |
-| Schema explícito na Silver | O `CREATE TABLE` é o contrato; os `COMMENT` aparecem no Catalog Explorer |
-| Chave `(fonte, id)` | O mesmo evento tem IDs diferentes em cada catálogo, e nada impede colisão de IDs entre eles |
-| `MERGE` com `atualizado_em` mais novo | Idempotência e proteção contra versão velha sobrescrevendo revisão |
-| Silver não filtra por tipo | Filtrar ali decidiria por todos os consumidores; a Gold, que conhece a pergunta, filtra |
-| Change Data Feed ligado desde o início | Vai medir quanto a primeira estimativa de magnitude erra |
-| Gold com `CREATE OR REPLACE` | Pequena e derivada: recalcular é mais simples e não perde nada |
-| Gold nunca soma as fontes | Somar contaria o mesmo terremoto duas vezes |
-
----
-
-## Solução de problemas
-
-| Sintoma | Causa provável | O que fazer |
+| Parâmetro do job | Padrão | Efeito |
 |---|---|---|
-| `LOCATION_OVERLAP` no Auto Loader | Checkpoint compartilhado entre fontes | Garanta um checkpoint por fonte; apague o checkpoint e a tabela afetados |
-| `X eventos passa do limite de Y` | Mês com mais eventos que o limite da API | Divida a janela (ex.: quinzenas) ou aumente `minmagnitude` |
-| `/count disse X, vieram Y` | Resposta truncada ou dado mudou entre as chamadas | Rode de novo o mês afetado |
-| `DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE` | Mesmo `(fonte, id)` duplicado na origem | Verifique a etapa de deduplicação da Silver |
-| Job termina rápido e a Bronze fica vazia | `extrair=nao` com a landing vazia | Rode com `--params extrair=sim` |
-| `bundle validate` falha com `invalid_grant` | Token do perfil expirado | `databricks auth login --profile <perfil>` |
+| `ano` | `2025` | Ano extraído das APIs |
+| `extrair` | `nao` | `sim` chama as APIs; `nao` só carrega o que já está na landing |
+
+---
+
+## 📁 Estrutura do repositório
+
+```
+.
+├── databricks.yml                    # bundle: nome, variáveis e ambientes (dev/prod)
+├── resources/
+│   └── lakehouse_sismico.job.yml     # definição do job e das tasks
+└── src/
+    ├── bronze_ingestao.py            # API → landing → Bronze
+    ├── 03_silver.py                  # Bronze → Silver
+    └── 04_gold.py                    # Silver → Gold
+```
+
+---
+
+## 🔭 Próximos passos
+
+- [ ] Medir **quanto a primeira estimativa erra**, a partir das revisões acumuladas no Change Data Feed.
+- [ ] Carga incremental diária, com agendamento do job.
+- [ ] Parametrizar o catálogo nos notebooks para isolar de fato `dev` e `prod`.
+- [ ] Dashboard AI/BI sobre as tabelas Gold.
+- [ ] Testes de qualidade de dados (expectativas) e CI com `bundle validate` a cada pull request.
